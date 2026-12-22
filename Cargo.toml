@@ -1,0 +1,40 @@
+[package]
+name = "mobile_gpu_bw"
+version = "0.1.0"
+edition = "2024"
+description = "Android GPU bandwidth monitor (Adreno KGSL / Mali kbase) — egui native UI"
+license = "MIT"
+publish = false
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+# theme.rs 直接 use egui::{...}；与 eframe 0.31 同版本。
+egui = "0.31"
+egui_plot = "0.31"
+# 仅主题自检（GPU_BW_THEME_CHECK）用：glReadPixels 读回帧缓冲存 PNG。
+glow = { version = "0.16", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+
+# Linux 交叉编译需要 x11/wayland feature（winit 平台 impl），否则报
+# "The platform you're compiling for is not supported by winit"。
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+# 只用于把 android-helper/gpu_hwc.c 交叉编译进 assets；没有 NDK 时自动跳过。
+cc = { version = "1", optional = true }
+
+[features]
+default = []
+# 主题自检：app 内截屏存 PNG（glReadPixels）。
+theme-check = ["dep:glow"]
+# 开启后 build.rs 会尝试用 NDK clang 编译 gpu_hwc.c 并内嵌进二进制
+build-helper = ["dep:cc"]
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

@@ -1,0 +1,655 @@
+/*
+ * gpu_hwc — Android GPU 显存带宽 + 占用率采集（不制造 GPU 流量）
+ *
+ * 只依赖 libc，全部走硬件计数器 ioctl：
+ *   Adreno   KGSL perfcounter，VBIF/GBIF read/write beats × 32B
+ *            group 13 与 16 都探测；通道 0+1 求和（34+35 / 46+47）
+ *            占用率：PWR 组 countable 1，固定 19.2 MHz XO 时钟
+ *   Mali     kbase HWCNT，L2 external read/write beats × 16B
+ *
+ * 构建（NDK r27）：
+ *   aarch64-linux-android28-clang -O2 -pie -fPIE \
+ *     -Wl,-z,max-page-size=16384 \
+ *     -o android-helper/gpu_hwc android-helper/gpu_hwc.c -ldl
+ *
+ * stdout 每行一个 JSON:
+ *   {"ok":true,"readMb":1.2,"writeMb":3.4,"busyPct":40.0,"via":"adreno",
+ *    "counterGroup":13,"readCounters":"34+35","writeCounters":"46+47",
+ *    "beatBytes":32,"busyCounters":"PWR:1 / XO 19.2 MHz"}
+ */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+/* bionic 的 ioctl(int) 会把 bit31=1 的命令号符号扩展，内核对不上。 */
+static int sys_ioctl(int fd, unsigned long req, void *arg) {
+    return (int)syscall(__NR_ioctl, fd, req, arg);
+}
+
+static int g_interval_ms = 500;
+
+/* ---------- JSON 输出 ---------- */
+
+static void emit_ok(double read_mb, double write_mb, const char *via,
+                    int have_busy, double busy_pct) {
+    if (have_busy)
+        printf("{\"ok\":true,\"readMb\":%.3f,\"writeMb\":%.3f,"
+               "\"busyPct\":%.1f,\"via\":\"%s\"}\n",
+               read_mb, write_mb, busy_pct, via);
+    else
+        printf("{\"ok\":true,\"readMb\":%.3f,\"writeMb\":%.3f,"
+               "\"busyPct\":-1.0,\"via\":\"%s\"}\n",
+               read_mb, write_mb, via);
+    fflush(stdout);
+}
+
+static void emit_err(const char *via, const char *msg) {
+    printf("{\"ok\":false,\"via\":\"%s\",\"error\":\"%s\"}\n", via, msg);
+    fflush(stdout);
+}
+
+static int exists(const char *path) {
+    return access(path, F_OK) == 0;
+}
+
+static uint64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void sleep_ms(int ms) {
+    struct timespec ts;
+    if (ms < 1) ms = 1;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static int popcount64(uint64_t v) {
+    int n = 0;
+    while (v) {
+        n += (int)(v & 1u);
+        v >>= 1;
+    }
+    return n;
+}
+
+/* ---------- Adreno：KGSL perf counter ---------- */
+
+#define KGSL_IOC_TYPE 0x09
+
+struct kgsl_perfcounter_get {
+    unsigned int groupid;
+    unsigned int countable;
+    unsigned int offset;
+    unsigned int offset_hi;
+    unsigned int __pad;
+};
+
+struct kgsl_perfcounter_put {
+    unsigned int groupid;
+    unsigned int countable;
+    unsigned int __pad[2];
+};
+
+struct kgsl_perfcounter_read_group {
+    unsigned int groupid;
+    unsigned int countable;
+    unsigned long long value;
+};
+
+struct kgsl_perfcounter_read {
+    struct kgsl_perfcounter_read_group *reads;
+    unsigned int count;
+    unsigned int __pad[2];
+};
+
+#define IOCTL_KGSL_PERFCOUNTER_GET \
+    _IOWR(KGSL_IOC_TYPE, 0x38, struct kgsl_perfcounter_get)
+#define IOCTL_KGSL_PERFCOUNTER_PUT \
+    _IOW(KGSL_IOC_TYPE, 0x39, struct kgsl_perfcounter_put)
+#define IOCTL_KGSL_PERFCOUNTER_READ \
+    _IOWR(KGSL_IOC_TYPE, 0x3B, struct kgsl_perfcounter_read)
+
+#define ADRENO_BEAT_BYTES 32.0
+#define ADRENO_MAX_COUNTERS 4
+
+/* A6xx 的 GPU busy cycles 在 PWR 组 countable 1，固定由 19.2 MHz XO 驱动。
+ * 用 CP 组的 BUSY/ALWAYS 比值会在 power collapse 时虚高一倍：掉电期间
+ * clock 停了但 busy 没停。XO 是常开晶振，不受门控影响。 */
+#define ADRENO_BUSY_CLOCK_HZ 19200000.0
+#define ADRENO_BUSY_GROUP 12u   /* KGSL_PERFCOUNTER_GROUP_PWR = 0xC */
+#define ADRENO_BUSY_COUNTABLE 1u
+
+/* A6xx 的 GBIF 总带宽由两个并行通道组成。34/46 只是通道 0，
+ * 35/47 是通道 1；只读前者会稳定少算约一半。不同 KGSL 版本把
+ * GBIF/VBIF 暴露为 group 13 (0xD) 或 16 (0x10)，因此两组都保留探测。 */
+struct adreno_profile {
+    unsigned group;
+    unsigned read[2];
+    unsigned read_n;
+    unsigned write[2];
+    unsigned write_n;
+};
+
+static const struct adreno_profile k_adreno_profiles[] = {
+    {13, {34, 35}, 2, {46, 47}, 2},
+    {16, {34, 35}, 2, {46, 47}, 2},
+    {13, {63, 0}, 1, {84, 0}, 1},
+    {16, {63, 0}, 1, {84, 0}, 1},
+    {13, {150, 0}, 1, {151, 0}, 1},
+};
+
+static int kgsl_get(int fd, unsigned group, unsigned countable) {
+    struct kgsl_perfcounter_get g;
+    memset(&g, 0, sizeof(g));
+    g.groupid = group;
+    g.countable = countable;
+    return sys_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_GET, &g);
+}
+
+static void kgsl_put(int fd, unsigned group, unsigned countable) {
+    struct kgsl_perfcounter_put p;
+    memset(&p, 0, sizeof(p));
+    p.groupid = group;
+    p.countable = countable;
+    sys_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_PUT, &p);
+}
+
+static void kgsl_release_profile(int fd, const struct adreno_profile *profile) {
+    unsigned i;
+    for (i = 0; i < profile->read_n; i++)
+        kgsl_put(fd, profile->group, profile->read[i]);
+    for (i = 0; i < profile->write_n; i++)
+        kgsl_put(fd, profile->group, profile->write[i]);
+}
+
+/* 逐个 GET；中途失败就把已拿到的 PUT 回去，避免泄漏计数器槽位。 */
+static int kgsl_acquire_profile(int fd, const struct adreno_profile *profile) {
+    unsigned acquired_read = 0, acquired_write = 0, i;
+    for (i = 0; i < profile->read_n; i++) {
+        if (kgsl_get(fd, profile->group, profile->read[i]) != 0)
+            goto fail;
+        acquired_read++;
+    }
+    for (i = 0; i < profile->write_n; i++) {
+        if (kgsl_get(fd, profile->group, profile->write[i]) != 0)
+            goto fail;
+        acquired_write++;
+    }
+    return 0;
+
+fail:
+    for (i = 0; i < acquired_read; i++)
+        kgsl_put(fd, profile->group, profile->read[i]);
+    for (i = 0; i < acquired_write; i++)
+        kgsl_put(fd, profile->group, profile->write[i]);
+    return -1;
+}
+
+/* 一次 READ ioctl 同时取回带宽计数器和 busy 计数器。 */
+static int kgsl_read_profile(int fd, const struct adreno_profile *profile,
+                             int have_busy,
+                             unsigned long long *rv, unsigned long long *wv,
+                             unsigned long long *busy) {
+    struct kgsl_perfcounter_read_group groups[ADRENO_MAX_COUNTERS + 2];
+    struct kgsl_perfcounter_read req;
+    unsigned i, index = 0;
+    memset(groups, 0, sizeof(groups));
+    for (i = 0; i < profile->read_n; i++, index++) {
+        groups[index].groupid = profile->group;
+        groups[index].countable = profile->read[i];
+    }
+    for (i = 0; i < profile->write_n; i++, index++) {
+        groups[index].groupid = profile->group;
+        groups[index].countable = profile->write[i];
+    }
+    if (have_busy) {
+        groups[index].groupid = ADRENO_BUSY_GROUP;
+        groups[index].countable = ADRENO_BUSY_COUNTABLE;
+        index++;
+    }
+    memset(&req, 0, sizeof(req));
+    req.reads = groups;
+    req.count = index;
+    if (sys_ioctl(fd, IOCTL_KGSL_PERFCOUNTER_READ, &req) < 0) return -1;
+    *rv = 0;
+    *wv = 0;
+    for (i = 0; i < profile->read_n; i++)
+        *rv += groups[i].value;
+    for (i = 0; i < profile->write_n; i++)
+        *wv += groups[profile->read_n + i].value;
+    if (have_busy)
+        *busy = groups[profile->read_n + profile->write_n].value;
+    return 0;
+}
+
+/* 超过 100% 是掉电重置或读取竞态，丢掉这个点，不截成假的 100%。 */
+static int adreno_busy_pct(unsigned long long b0, unsigned long long b1,
+                           double dt, double *pct) {
+    if (b1 < b0 || dt <= 0.0) return -1;
+    *pct = (double)(b1 - b0) * 100.0 / (ADRENO_BUSY_CLOCK_HZ * dt);
+    if (*pct < 0.0 || *pct > 100.0) return -1;
+    return 0;
+}
+
+static int run_adreno(void) {
+    int fd, i, got = 0, have_busy = 0;
+    const struct adreno_profile *profile = NULL;
+    unsigned long long r0 = 0, w0 = 0, r1, w1, b0 = 0, b1;
+    uint64_t t0, t1;
+    char msg[200];
+
+    fd = open("/dev/kgsl-3d0", O_RDWR);
+    if (fd < 0) {
+        snprintf(msg, sizeof(msg), "open /dev/kgsl-3d0: %s", strerror(errno));
+        emit_err("adreno", msg);
+        return 1;
+    }
+    for (i = 0; i < (int)(sizeof(k_adreno_profiles) / sizeof(k_adreno_profiles[0])); i++) {
+        if (kgsl_acquire_profile(fd, &k_adreno_profiles[i]) == 0) {
+            profile = &k_adreno_profiles[i];
+            got = 1;
+            break;
+        }
+    }
+    if (!got) {
+        /* A7xx 起高通把计数器 gate 在 /sys/class/kgsl/kgsl-3d0/perfcounter。
+         * shell 能写就打开再重试一次；写不进就是需要 root。 */
+        int pf = open("/sys/class/kgsl/kgsl-3d0/perfcounter", O_WRONLY);
+        if (pf >= 0) {
+            (void)write(pf, "1", 1);
+            close(pf);
+            for (i = 0; i < (int)(sizeof(k_adreno_profiles) / sizeof(k_adreno_profiles[0])); i++) {
+                if (kgsl_acquire_profile(fd, &k_adreno_profiles[i]) == 0) {
+                    profile = &k_adreno_profiles[i];
+                    got = 1;
+                    break;
+                }
+            }
+        }
+    }
+    if (!got) {
+        snprintf(msg, sizeof(msg),
+                 "KGSL GPU perfcounter 不可用 (%s)。若为 EPERM：量产 ROM 把计数器 gate 在 "
+                 "/sys/class/kgsl/kgsl-3d0/perfcounter，需要 adb root",
+                 strerror(errno));
+        emit_err("adreno", msg);
+        close(fd);
+        return 1;
+    }
+    if (kgsl_get(fd, ADRENO_BUSY_GROUP, ADRENO_BUSY_COUNTABLE) == 0)
+        have_busy = 1;
+
+    if (kgsl_read_profile(fd, profile, have_busy, &r0, &w0, &b0) < 0) {
+        snprintf(msg, sizeof(msg), "KGSL read: %s", strerror(errno));
+        emit_err("adreno", msg);
+        if (have_busy)
+            kgsl_put(fd, ADRENO_BUSY_GROUP, ADRENO_BUSY_COUNTABLE);
+        kgsl_release_profile(fd, profile);
+        close(fd);
+        return 1;
+    }
+    t0 = mono_ns();
+    for (;;) {
+        double dt, read_mb, write_mb, busy_pct = 0.0;
+        int emit_busy = 0;
+        sleep_ms(g_interval_ms);
+        if (kgsl_read_profile(fd, profile, have_busy, &r1, &w1, &b1) < 0) {
+            emit_err("adreno", "KGSL read 中断");
+            break;
+        }
+        t1 = mono_ns();
+        /* GPU 掉电时 KGSL 可能把计数器读成 0，无符号相减会爆成 1e15。
+         * 这种点丢掉，重新对齐（beats 类由驱动 save/restore 保持连续）。 */
+        if (r1 < r0 || w1 < w0) {
+            r0 = r1;
+            w0 = w1;
+            b0 = b1;
+            t0 = t1;
+            continue;
+        }
+        dt = (double)(t1 - t0) / 1e9;
+        if (dt < 0.05) dt = 0.05;
+        read_mb = (double)(r1 - r0) * ADRENO_BEAT_BYTES / 1048576.0 / dt;
+        write_mb = (double)(w1 - w0) * ADRENO_BEAT_BYTES / 1048576.0 / dt;
+        if (read_mb > 50000.0 || write_mb > 50000.0) {
+            r0 = r1;
+            w0 = w1;
+            b0 = b1;
+            t0 = t1;
+            continue;
+        }
+        if (have_busy && adreno_busy_pct(b0, b1, dt, &busy_pct) == 0)
+            emit_busy = 1;
+        emit_ok(read_mb, write_mb, "adreno", emit_busy, busy_pct);
+        r0 = r1;
+        w0 = w1;
+        b0 = b1;
+        t0 = t1;
+    }
+    if (have_busy)
+        kgsl_put(fd, ADRENO_BUSY_GROUP, ADRENO_BUSY_COUNTABLE);
+    kgsl_release_profile(fd, profile);
+    close(fd);
+    return 0;
+}
+
+/* ---------- Mali：kbase HWCNT ---------- */
+
+#define KBASE_IOCTL_VERSION_CHECK 0xc0048000u
+#define KBASE_IOCTL_SET_FLAGS     0x40048001u
+#define KBASE_IOCTL_GET_GPUPROPS  0x40108003u
+#define KBASE_IOCTL_HWCNT_SETUP   0x40148008u
+#define HWCNT_GET_BUFFER_SIZE     0x8004be01u
+#define HWCNT_DUMP                0x4004be10u
+#define HWCNT_CLEAR               0x4004be11u
+#define HWCNT_GET_BUFFER          0x8010be20u
+#define HWCNT_PUT_BUFFER          0x4010be21u
+
+struct kbase_gpuprops {
+    uint64_t buffer;
+    uint32_t size;
+    uint32_t flags;
+};
+
+struct hwcnt_meta {
+    uint64_t timestamp;
+    uint32_t event_id;
+    uint32_t buffer_idx;
+};
+
+struct hwcnt_setup {
+    uint32_t buffer_count;
+    uint32_t jm_bm;
+    uint32_t shader_bm;
+    uint32_t tiler_bm;
+    uint32_t mmu_l2_bm;
+};
+
+/* 量产机默认关掉非特权 profiling。shell 能写这个开关时，先打开再握手。 */
+static void enable_mali_profiling(void) {
+    DIR *d = opendir("/sys/module");
+    struct dirent *de;
+    if (!d) return;
+    while ((de = readdir(d)) != NULL) {
+        char path[256];
+        int fd;
+        if (strncmp(de->d_name, "mali_kbase", 10) != 0) continue;
+        snprintf(path, sizeof(path),
+                 "/sys/module/%s/parameters/kbase_unprivileged_global_profiling",
+                 de->d_name);
+        fd = open(path, O_WRONLY);
+        if (fd < 0) continue;
+        (void)write(fd, "1", 1);
+        close(fd);
+    }
+    closedir(d);
+}
+
+static int kbase_version(int fd) {
+    static const uint32_t majors[] = {11, 12, 13, 14, 15, 16, 10, 8, 1};
+    uint32_t v = 11;
+    int i;
+    if (sys_ioctl(fd, KBASE_IOCTL_VERSION_CHECK, &v) == 0) return 0;
+    /* 版本不对时，内核会把支持的 major 写回结构体。 */
+    if ((v & 0xffffu) != 0 && (v & 0xffffu) != 11) {
+        uint32_t want = v & 0xffffu;
+        if (sys_ioctl(fd, KBASE_IOCTL_VERSION_CHECK, &want) == 0) return 0;
+    }
+    for (i = 0; i < (int)(sizeof(majors) / sizeof(majors[0])); i++) {
+        uint32_t m = majors[i];
+        if (sys_ioctl(fd, KBASE_IOCTL_VERSION_CHECK, &m) == 0) return 0;
+    }
+    return -1;
+}
+
+/* key 0x1B 的值是 L2 present mask，popcount 即 slice 数。两种打包都试。 */
+static unsigned mali_l2_slices(const uint8_t *buf, uint32_t len) {
+    uint32_t i;
+    unsigned best = 0;
+    for (i = 0; i + 8 <= len; ) {
+        uint32_t word, key;
+        uint64_t val;
+        int wide;
+        memcpy(&word, buf + i, 4);
+        wide = ((word & 3u) == 3u);
+        if (wide) {
+            if (i + 12 > len) break;
+            memcpy(&val, buf + i + 4, 8);
+            i += 12;
+        } else {
+            uint32_t v32;
+            memcpy(&v32, buf + i + 4, 4);
+            val = v32;
+            i += 8;
+        }
+        key = word >> 2;
+        if (key == 0x1Bu && val) {
+            int n = popcount64(val);
+            if (n >= 1 && n <= 8) best = (unsigned)n;
+        }
+    }
+    if (best) return best;
+    for (i = 0; i + 8 <= len; ) {
+        uint32_t word, key;
+        uint64_t val;
+        int wide;
+        memcpy(&word, buf + i, 4);
+        wide = ((word >> 30) == 3u);
+        key = word & 0x3fffffffu;
+        if (wide) {
+            if (i + 12 > len) break;
+            memcpy(&val, buf + i + 4, 8);
+            i += 12;
+        } else {
+            uint32_t v32;
+            memcpy(&v32, buf + i + 4, 4);
+            val = v32;
+            i += 8;
+        }
+        if (key == 0x1Bu && val) {
+            int n = popcount64(val);
+            if (n >= 1 && n <= 8) return (unsigned)n;
+        }
+    }
+    return 1;
+}
+
+static uint32_t load_u32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static int run_mali(void) {
+    int fd = -1, reader = -1;
+    uint32_t flags = 0, zero = 0, buf_size = 0;
+    struct kbase_gpuprops props;
+    struct hwcnt_setup setup;
+    struct hwcnt_meta meta;
+    uint8_t *map = NULL;
+    uint8_t *prop_buf = NULL;
+    unsigned slices = 1;
+    int primed = 0;
+    uint32_t prev_r = 0, prev_w = 0;
+    uint64_t prev_ts = 0;
+    char msg[200];
+    const char *paths[] = {"/dev/mali0", "/dev/mali", NULL};
+    int i;
+
+    for (i = 0; paths[i]; i++) {
+        fd = open(paths[i], O_RDWR);
+        if (fd >= 0) break;
+    }
+    if (fd < 0) {
+        snprintf(msg, sizeof(msg), "open /dev/mali0: %s", strerror(errno));
+        emit_err("mali", msg);
+        return 1;
+    }
+    enable_mali_profiling();
+    if (kbase_version(fd) < 0) {
+        int e = errno;
+        if (e == EPERM || e == EACCES) {
+            emit_err("mali",
+                     "内核拒绝非特权硬件计数器。这台量产系统没打开 "
+                     "kbase_unprivileged_global_profiling，adb 写不了这个开关（需要 root）");
+        } else {
+            snprintf(msg, sizeof(msg), "kbase version check 失败: %s", strerror(e));
+            emit_err("mali", msg);
+        }
+        close(fd);
+        return 1;
+    }
+    if (sys_ioctl(fd, KBASE_IOCTL_SET_FLAGS, &flags) < 0) {
+        snprintf(msg, sizeof(msg), "kbase set_flags: %s", strerror(errno));
+        emit_err("mali", msg);
+        close(fd);
+        return 1;
+    }
+    memset(&props, 0, sizeof(props));
+    if (sys_ioctl(fd, KBASE_IOCTL_GET_GPUPROPS, &props) >= 0 &&
+        props.size > 0 && props.size < 65536) {
+        prop_buf = (uint8_t *)calloc(1, props.size);
+        if (prop_buf) {
+            props.buffer = (uint64_t)(uintptr_t)prop_buf;
+            if (sys_ioctl(fd, KBASE_IOCTL_GET_GPUPROPS, &props) == 0)
+                slices = mali_l2_slices(prop_buf, props.size);
+            free(prop_buf);
+        }
+    } else {
+        /* 旧驱动把长度放在返回值里 */
+        int n = sys_ioctl(fd, KBASE_IOCTL_GET_GPUPROPS, &props);
+        if (n > 0 && n < 65536) {
+            prop_buf = (uint8_t *)calloc(1, (size_t)n);
+            if (prop_buf) {
+                props.buffer = (uint64_t)(uintptr_t)prop_buf;
+                props.size = (uint32_t)n;
+                props.flags = 0;
+                if (sys_ioctl(fd, KBASE_IOCTL_GET_GPUPROPS, &props) == 0)
+                    slices = mali_l2_slices(prop_buf, (uint32_t)n);
+                free(prop_buf);
+            }
+        }
+    }
+    if (slices < 1) slices = 1;
+    if (slices > 8) slices = 8;
+
+    memset(&setup, 0, sizeof(setup));
+    setup.buffer_count = 4;
+    setup.jm_bm = 0xffffffffu;
+    setup.shader_bm = 0xffffffffu;
+    setup.tiler_bm = 0xffffffffu;
+    setup.mmu_l2_bm = 0xffffffffu;
+    reader = sys_ioctl(fd, KBASE_IOCTL_HWCNT_SETUP, &setup);
+    if (reader < 0) {
+        snprintf(msg, sizeof(msg), "hwcnt setup: %s", strerror(errno));
+        emit_err("mali", msg);
+        close(fd);
+        return 1;
+    }
+    if (sys_ioctl(reader, HWCNT_GET_BUFFER_SIZE, &buf_size) < 0 ||
+        buf_size < 0x300 || buf_size > 16 * 1024 * 1024) {
+        snprintf(msg, sizeof(msg), "hwcnt buffer size %u 不可用", buf_size);
+        emit_err("mali", msg);
+        close(reader);
+        close(fd);
+        return 1;
+    }
+    map = (uint8_t *)mmap(NULL, (size_t)buf_size * 4, PROT_READ, MAP_SHARED, reader, 0);
+    if (map == MAP_FAILED) {
+        snprintf(msg, sizeof(msg), "hwcnt mmap: %s", strerror(errno));
+        emit_err("mali", msg);
+        close(reader);
+        close(fd);
+        return 1;
+    }
+    sys_ioctl(reader, HWCNT_CLEAR, &zero);
+
+    for (;;) {
+        uint32_t sum_r = 0, sum_w = 0, s;
+        uint8_t *sample;
+        uint64_t ts;
+        double dt, read_mb, write_mb;
+        sleep_ms(g_interval_ms);
+        if (sys_ioctl(reader, HWCNT_DUMP, &zero) < 0) {
+            emit_err("mali", "hwcnt dump 失败");
+            break;
+        }
+        memset(&meta, 0, sizeof(meta));
+        if (sys_ioctl(reader, HWCNT_GET_BUFFER, &meta) < 0 || meta.buffer_idx > 3) {
+            emit_err("mali", "hwcnt get_buffer 失败");
+            break;
+        }
+        sample = map + (size_t)buf_size * meta.buffer_idx;
+        /* counter block 基址 0x200，每 slice 步长 0x100；
+         * L2 external read 在 +0x80，write 在 +0xBC。 */
+        for (s = 0; s < slices; s++) {
+            uint32_t off = 0x200u + s * 0x100u;
+            if (off + 0xbc + 4 > buf_size) break;
+            sum_r += load_u32(sample + off + 0x80);
+            sum_w += load_u32(sample + off + 0xbc);
+        }
+        ts = meta.timestamp ? meta.timestamp : mono_ns();
+        sys_ioctl(reader, HWCNT_PUT_BUFFER, &meta);
+        if (!primed) {
+            primed = 1;
+            prev_r = sum_r;
+            prev_w = sum_w;
+            prev_ts = ts;
+            continue;
+        }
+        dt = (double)(ts - prev_ts) / 1e9;
+        if (dt < 0.05) dt = (double)g_interval_ms / 1000.0;
+        /* L2_EXT_*_BEATS × 16 字节，与 ARM AXI 128-bit 一致 */
+        read_mb = (double)(sum_r - prev_r) * 16.0 / 1048576.0 / dt;
+        write_mb = (double)(sum_w - prev_w) * 16.0 / 1048576.0 / dt;
+        if (read_mb > 50000.0 || write_mb > 50000.0) {
+            prev_r = sum_r;
+            prev_w = sum_w;
+            prev_ts = ts;
+            continue;
+        }
+        emit_ok(read_mb, write_mb, "mali", 0, 0.0);
+        prev_r = sum_r;
+        prev_w = sum_w;
+        prev_ts = ts;
+    }
+    munmap(map, (size_t)buf_size * 4);
+    close(reader);
+    close(fd);
+    return 0;
+}
+
+static int is_adreno(void) {
+    return exists("/dev/kgsl-3d0") || exists("/sys/class/kgsl/kgsl-3d0");
+}
+
+static int is_mali(void) {
+    return exists("/dev/mali0") || exists("/dev/mali");
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        int v = atoi(argv[1]);
+        if (v >= 100 && v <= 60000) g_interval_ms = v;
+    }
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (is_adreno()) return run_adreno();
+    if (is_mali()) return run_mali();
+    emit_err("unknown", "既不是 Adreno 也不是 Mali（没有 /dev/kgsl-3d0 也没有 /dev/mali0）");
+    return 1;
+}

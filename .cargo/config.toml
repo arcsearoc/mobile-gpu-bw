@@ -1,0 +1,8 @@
+# 交叉编译配置。
+# Linux：Homebrew messense/macos-cross-toolchains 的 gcc（自带 sysroot，链接完整）。
+[target.x86_64-unknown-linux-gnu]
+linker = "/opt/homebrew/bin/x86_64-linux-gnu-gcc"
+
+# Windows：mingw-w64 链接器（brew install mingw-w64）
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
