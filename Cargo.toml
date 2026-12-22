@@ -1,6 +1,6 @@
 [package]
 name = "mobile_gpu_bw"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Android GPU bandwidth monitor (Adreno KGSL / Mali kbase) — egui native UI"
 license = "MIT"

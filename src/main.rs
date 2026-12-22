@@ -108,6 +108,8 @@ struct App {
     adb: Adb,
     /// 顶栏品牌 logo（assets/icons/logo-64.png，纹理句柄）。
     logo: egui::TextureHandle,
+    /// 关于面板开关。
+    about_open: bool,
     /// 主题自检：第一帧注入数据，第二帧存图。
     theme_check_done: bool,
     devices: Vec<adb::Device>,
@@ -233,6 +235,7 @@ impl App {
             adb,
             logo,
             theme_check_done: false,
+            about_open: false,
             devices: Vec::new(),
             selected: 0,
             interval_idx: 1,
@@ -777,6 +780,13 @@ impl eframe::App for App {
                     if ui.add(theme::secondary_button("刷新设备")).clicked() {
                         self.do_refresh();
                     }
+                    if ui
+                        .add(theme::ghost_button("ⓘ"))
+                        .on_hover_text("关于")
+                        .clicked()
+                    {
+                        self.about_open = true;
+                    }
                     // 状态文本右对齐在「左侧元素之后的剩余矩形」里。egui 在不换行的
                     // 水平布局里默认 wrap_mode = Extend（max_width = ∞），窗口变窄时
                     // 这段长文本会向左溢出、画到标题/设备数/按钮上面叠成两层字。
@@ -795,6 +805,79 @@ impl eframe::App for App {
                     });
                 });
             });
+
+        // ---- 关于面板 ----（顶栏 ⓘ 触发，居中弹窗，与卡片同风格）
+        if self.about_open {
+            let mut open = true;
+            egui::Window::new("关于")
+                .id(egui::Id::new("about"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(400.0)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(theme::CARD_FILL)
+                        .stroke(egui::Stroke::new(1.0_f32, theme::CARD_STROKE))
+                        .corner_radius(egui::CornerRadius::same(18))
+                        .inner_margin(egui::Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.image((self.logo.id(), egui::vec2(56.0, 56.0)));
+                        ui.vertical(|ui| {
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new("GPU Bandwidth")
+                                    .size(22.0)
+                                    .strong()
+                                    .color(theme::TXT),
+                            );
+                            theme::caption(
+                                ui,
+                                &format!(
+                                    "v{} · Android GPU 带宽监视器",
+                                    env!("CARGO_PKG_VERSION")
+                                ),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "通过 adb 连接 Android 手机，被动读取 Adreno KGSL / Mali kbase \
+                             硬件计数器，实时绘制 GPU 占用率与读/写带宽——只观测，不制造流量。",
+                        )
+                        .size(14.0)
+                        .color(theme::TXT_DIM),
+                    );
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    for (k, v) in [
+                        ("作者", "小黑"),
+                        (
+                            "平台",
+                            "macOS (universal) · Linux (deb) · Windows (exe)",
+                        ),
+                        ("仓库", "github.com/arcsearoc/mobile-gpu-bw"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(theme::TXT_FAINT, egui::RichText::new(k).size(13.0));
+                            ui.colored_label(theme::TXT, egui::RichText::new(v).size(14.0));
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(theme::primary_button("关闭")).clicked() {
+                            open = false;
+                        }
+                    });
+                });
+            if !open {
+                self.about_open = false;
+            }
+        }
 
         // ---- 左侧控制栏 ----（整栏字号 12–13 → 15，标题/日志再大一档）
         egui::SidePanel::left("side")
